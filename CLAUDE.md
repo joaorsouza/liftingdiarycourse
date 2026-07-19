@@ -10,17 +10,18 @@ npm run build   # production build
 npm run start   # serve the production build
 npm run lint    # eslint
 
-npm run db:push      # sync schema.ts -> DB directly, no migration file (dev only)
 npm run db:generate  # write a .sql migration to drizzle/ (does not touch the DB)
-npm run db:migrate   # apply pending migrations (the production path)
+npm run db:migrate   # apply pending migrations (the flow — see Database section)
+npm run db:seed      # wipe + repopulate with fake dev data (db/seed.ts)
 npm run db:studio    # browser GUI over the data
+npm run db:push      # DEPRECATED: direct sync, no history. Do not use — see Database section
 ```
 
 No test runner is configured yet.
 
 ## State of the codebase
 
-Essentially a `create-next-app` scaffold with Clerk auth and Drizzle/Neon layered on top. `app/page.tsx` is still the stock Next.js template page; nothing lifting-diary-specific exists yet. `db/schema.ts` still holds the `users` example table copied verbatim from the Drizzle docs — it is a placeholder to prove the setup works, **not** the domain model. Expect to be creating structure rather than fitting into it.
+A `create-next-app` scaffold with Clerk auth and Drizzle/Neon on top. `app/page.tsx` is still the stock Next.js template page; the UI is not built yet. The **domain schema exists**, though: `db/schema.ts` models the normalized workout-logging schema — `exercises`, `workouts`, `workout_exercises`, `sets` — with Drizzle relations wired for the relational API. The old `users` placeholder from the Drizzle docs is gone. `db/seed.ts` populates realistic fake data (`npm run db:seed`). Expect to be building the UI on top of a settled data model, not designing the model from scratch.
 
 ## Auth (Clerk)
 
@@ -44,14 +45,18 @@ Neon serverless Postgres (`sa-east-1`), Drizzle ORM via the `neon-http` driver. 
 - **Env lives in `.env.local`, not `.env`.** The docs assume `.env`; Clerk already owned `.env.local`, so `DATABASE_URL` joined it. Consequence: `drizzle.config.ts` must call `config({ path: ".env.local" })` explicitly — bare `import 'dotenv/config'` reads `.env` and would fail with an empty-url error.
 - **`db/` at the repo root, not `src/db/`.** The docs use `src/`; this project has no `src/`, and `@/*` maps to the root. So it's `@/db` and `@/db/schema`.
 - **`db/index.ts` exports `db`** (the docs create a throwaway script instead) and passes `{ client: sql, schema }`. Passing `schema` is what enables the relational API (`db.query.*.findMany({ with: ... })`); without it `db.query` does not exist.
-- **`db:push` while the DB is disposable; switch to generate/migrate once real data exists.** `push` keeps no history, so it resolves a column rename as DROP + ADD and silently destroys data. At the switchover: delete `drizzle/`, run `db:generate` once for a clean initial migration, then generate/migrate forever after.
-- **`drizzle/` is committed** when it exists — migrations are the DB's version history. It does not exist yet (only `push` has been run).
-- **Editing `schema.ts` changes the TypeScript types immediately but not the database.** The gap shows up only at runtime as `column "x" does not exist`. Nothing auto-applies: the dev server never runs DDL. Treat "edit schema → run `db:push`" as one action.
+- **Migrations are live — do NOT use `db:push` anymore.** The project has switched off `push`. The flow is now: edit `schema.ts` → `npm run db:generate` (writes a new `.sql` to `drizzle/`) → `npm run db:migrate` (applies it). `push` keeps no history and resolves a column rename as DROP + ADD, silently destroying data; `generate` prompts on renames and emits the correct `ALTER ... RENAME`. Review the generated `.sql` before migrating, especially for renames and type changes.
+- **The initial migration was baselined, not applied.** The tables already existed from earlier `push` runs, so `drizzle/0000_daily_brother_voodoo.sql` was marked already-applied by inserting a matching row into `drizzle.__drizzle_migrations` (journal timestamp + the file's SHA-256). This is why `db:migrate` is currently a no-op. Future migrations apply normally.
+- **`drizzle/` is committed** — migrations are the DB's version history. It now exists (migration `0000` + `meta/`).
+- **Editing `schema.ts` changes the TypeScript types immediately but not the database.** The gap shows up only at runtime as `column "x" does not exist`. Nothing auto-applies: the dev server never runs DDL. Treat "edit schema → `db:generate` → `db:migrate`" as one action.
 - Drizzle infers column names from the object keys (`name: varchar()` → column `name`). Pass a string to diverge: `varchar("full_name")`.
 
-### Open modeling decision
+### Modeling decisions (settled)
 
-**Clerk owns users.** Domain tables should most likely carry the Clerk `userId` (a string like `user_2abc...`) rather than the project keeping its own `users` table mirroring name/email. Not yet decided or implemented — confirm with the user before modeling it either way.
+- **Clerk owns users — no `users` table.** `workouts.user_id` is a plain `varchar` holding the Clerk id (`user_2abc...`), with no FK to any local table. Domain rows carry the Clerk id directly rather than mirroring name/email into Postgres.
+- **The schema is normalized four levels deep:** `workouts` → `workout_exercises` (join to the shared `exercises` catalog, with an `order`) → `sets`. FKs cascade on delete *downward* (deleting a workout removes its exercises and sets); `workout_exercises.exercise_id` is `onDelete: "restrict"` so a catalog entry in use cannot be deleted.
+- **`sets.weight` is `numeric` and nullable.** Drizzle 0.x types `numeric` as **`string`**, not `number` — write `"62.5"`, and `Number(...)` it before doing math. `null` weight means bodyweight (e.g. pull-ups), which is distinct from `0` — any volume calculation must treat the two differently.
+- **`started_at` / `completed_at` timestamps use `timestamp` (no time zone) — wall-clock, not an instant.** When constructing dates in scripts (see `db/seed.ts`), append `Z` to the ISO string (`new Date(\`${day}T${time}:00Z\`)`). Without it, JS parses the string as machine-local time and shifts the value by the local offset on write; the naive column stores the shifted number verbatim and it cannot be recovered. A workout logged at 18:05 must read back 18:05 regardless of the machine's time zone.
 
 ## Stack notes
 
